@@ -227,6 +227,7 @@ export async function updateConfluenceDocPage({
   subtaskDescription,
   customPageTitle,
   templateFields,
+  mode = 'create',
 }) {
   const config = getConfig();
   const current = await getConfluencePageContent(pageId);
@@ -264,7 +265,7 @@ export async function updateConfluenceDocPage({
     space: { key: current.spaceKey },
     version: {
       number: nextVersion,
-      message: `Synced from Jira ${subtaskKey} via Gemini AI`,
+      message: `Synced from Jira ${subtaskKey} via AI (${mode === 'update' ? 'merge update' : 'full rebuild'})`,
     },
     body: {
       storage: {

@@ -163,7 +163,7 @@
         <SyncSection
           v-else
           :gemini-configured="geminiConfigured"
-          :gemini-model="aiModel"
+          :gemini-model="aiModelLabel"
           :ai-model="aiModel"
           :initial-issue-key="syncTargetIssueKey"
           :initial-confluence-page-id="syncTargetPageId"
@@ -201,7 +201,10 @@ const geminiConfigured = ref(false);
 const geminiModel = ref('gemini-2.5-flash');
 const aiModel = ref('gemini-2.5-flash');
 const aiModels = ref(['gemini-2.5-flash']);
-const aiModelOptions = computed(() => aiModels.value.map((id) => ({ id, label: id })));
+const aiModelOptions = ref([{ id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash · Gemini API' }]);
+const aiModelLabel = computed(
+  () => aiModelOptions.value.find((o) => o.id === aiModel.value)?.label || aiModel.value
+);
 
 watch(aiModel, (value) => {
   try {
@@ -571,6 +574,9 @@ onMounted(async () => {
     }
     if (Array.isArray(configData.aiModels) && configData.aiModels.length > 0) {
       aiModels.value = configData.aiModels;
+    }
+    if (Array.isArray(configData.aiModelOptions) && configData.aiModelOptions.length > 0) {
+      aiModelOptions.value = configData.aiModelOptions;
     }
     const savedModel = window.localStorage.getItem('jira_doc_creator_ai_model');
     if (savedModel && aiModels.value.includes(savedModel)) {

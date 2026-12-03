@@ -4,6 +4,7 @@ import {
   WORK_TYPES,
   ensureRequiredApiHeaders,
   ensureRequiredDbColumns,
+  mergeTemplateFields,
 } from '../templates/confluenceTemplates.js';
 import { markdownToAdf } from '../utils/markdownToAdf.js';
 
@@ -122,7 +123,7 @@ async function callAi({ prompt, model, temperature = 0.2, jsonMode = false, maxT
   return { model: resolvedModel, text: candidateText };
 }
 
-function buildPrompt({ issueContext, currentConfluencePage, workType }) {
+function buildPrompt({ issueContext, currentConfluencePage, workType, mode = 'create', existingFields = null }) {
   const isDb = workType === WORK_TYPES.DATABASE_DESIGN;
 
   const commentsText =
@@ -135,6 +136,30 @@ function buildPrompt({ issueContext, currentConfluencePage, workType }) {
   const currentStorageHtml = currentConfluencePage?.storageHtml
     ? currentConfluencePage.storageHtml.slice(0, 12000)
     : 'No existing Confluence content.';
+
+  const mergeInstruction =
+    mode === 'update'
+      ? `\nUPDATE (MERGE) MODE — this is the most important rule:
+You are updating an EXISTING Confluence specification, not writing a new one.
+The Jira card may describe only a small change. Preserve EVERY existing detail below that the Jira card does not explicitly change.
+- Never replace an existing value with a default, placeholder, or empty value.
+- Keep all existing headers/parameters, response fields, status codes, columns and indexes.
+- Add or modify only what the Jira card explicitly changes.
+- If the Jira description does not mention something, copy it unchanged from the existing specification below.
+\nExisting specification (JSON baseline — treat as the current source of truth):
+${JSON.stringify(existingFields?.templateFields || {}, null, 2).slice(0, 8000)}
+`
+      : '';
+
+  const emptyResponseRule =
+    mode === 'update'
+      ? '   - In MERGE mode, if the sample response in Jira is {} (empty) or has no fields, KEEP the existing "responseFields" and "responsePayloadJson" from the baseline below unchanged. Never clear documented response data.'
+      : '   - STRICT RULE FOR EMPTY RESPONSE ({}): If the sample response in Jira is {} (an empty JSON object) or has no fields, "responseFields" MUST be an empty array [] and "responsePayloadJson" MUST be "{}". Do NOT copy or keep placeholder fields (such as "code" or "data") from the existing Confluence HTML.';
+
+  const extraFieldsRule =
+    mode === 'update'
+      ? '3. In MERGE mode, do NOT invent new fields, and do NOT remove existing "requestId" or other documented fields unless the Jira card explicitly asks to remove them.'
+      : '3. STRICT RULE: Do NOT invent or auto-insert "requestId" (or any other extra field) into "headersAndParams" or "requestPayloadJson" unless it is explicitly present in the Jira Description or Jira Comments. If "requestId" was only a placeholder in the existing Confluence HTML and is NOT in Jira, remove it.';
 
   if (isDb) {
     return `You are a Senior Software Architect. Analyze the Jira issue details (Summary, Description, and Comments) along with the existing Confluence page HTML, and extract structured Database Design specification fields that strictly match our Confluence Database Design template.
@@ -157,7 +182,7 @@ ${commentsText}
 
 Existing Confluence Storage HTML:
 ${currentStorageHtml}
-
+${mergeInstruction}
 Return a valid JSON object matching this exact structure:
 {
   "workType": "DATABASE_DESIGN",
@@ -198,9 +223,11 @@ Pay special attention to:
      * "Authorization" (location: "Header", type: "String", mandatory: "Mandatory", example: "Bearer <jwe_token>", description: "JWE Token (สามารถแกะ memberId ออกมาได้)")
      * "Accept-Language" (location: "Header", type: "String", mandatory: "Mandatory", example: "th / en", description: "Language preference (th/en)")
      * "Content-Type" (location: "Header", type: "String", mandatory: "Mandatory", example: "application/json", description: "JSON request content type")
+     * "X-Application-Id" (location: "Header", type: "String", mandatory: "Mandatory", example: "BAYKSC20260803000503", description: "Application ID of the calling application")
+   - "X-Application-Id" MUST always be present in "headersAndParams" for every API endpoint, even when the Jira issue never mentions it.
 2. All Response fields — every field inside the Response Body JSON — must be extracted into "responseFields" (Section 4.1 Response Fields) with its data type, whether it is "Mandatory" or "Optional", an example value ("example"), and description.
-   - STRICT RULE FOR EMPTY RESPONSE ({}): If the sample response in Jira is {} (an empty JSON object) or has no fields, "responseFields" MUST be an empty array [] and "responsePayloadJson" MUST be "{}". Do NOT copy or keep placeholder fields (such as "code" or "data") from the existing Confluence HTML.
-3. STRICT RULE: Do NOT invent or auto-insert "requestId" (or any other extra field) into "headersAndParams" or "requestPayloadJson" unless it is explicitly present in the Jira Description or Jira Comments. If "requestId" was only a placeholder in the existing Confluence HTML and is NOT in Jira, remove it.
+${emptyResponseRule}
+${extraFieldsRule}
 4. For Section 4.3 Status & Error Codes ("statusCodes"):
    - When the Jira Description or Comments mention specific Exception class names (for example: "throw ApplicationNotFoundFieldException (412)", "throw ApplicationInvalidFieldException (412)", "throw CustomerInformationNotFoundException (500)", "throw PrescreenType1Exception (412)"), you MUST use the exact Exception class name in the "errorCode" field (e.g. "ApplicationNotFoundFieldException") instead of a generic error code, pair it with its HTTP status code in "httpStatus" (e.g. "412", "500", "410/417"), and describe the condition in "scenario". Create a separate entry in "statusCodes" for each exception/error case mentioned in Jira.
 
@@ -215,7 +242,7 @@ ${commentsText}
 
 Existing Confluence Storage HTML:
 ${currentStorageHtml}
-
+${mergeInstruction}
 Return a valid JSON object matching this exact structure:
 {
   "workType": "API_DEVELOPMENT",
@@ -295,8 +322,10 @@ export async function analyzeJiraForConfluenceSync({
   currentConfluencePage = null,
   workType = WORK_TYPES.API_DEVELOPMENT,
   model: requestedModel = '',
+  mode = 'create',
+  existingFields = null,
 }) {
-  const prompt = buildPrompt({ issueContext, currentConfluencePage, workType });
+  const prompt = buildPrompt({ issueContext, currentConfluencePage, workType, mode, existingFields });
   const { model, text } = await callAi({
     prompt,
     model: requestedModel,
@@ -330,47 +359,75 @@ export async function analyzeJiraForConfluenceSync({
       : WORK_TYPES.API_DEVELOPMENT;
 
   const tf = parsedResult.templateFields || {};
-  const normalizedResponsePayload = normalizePrettyJsonString(tf.responsePayloadJson, '');
+  const isMergeMode = mode === 'update';
+  // In merge mode the existing page is the fallback for anything the AI omits,
+  // so a sparse Jira card never resets a documented value to a template default.
+  const existingTf = isMergeMode ? existingFields?.templateFields || {} : {};
+  const rawIncomingResponsePayload = normalizePrettyJsonString(tf.responsePayloadJson, '');
+  // An empty-object response from a sparse Jira card must not wipe the
+  // response fields already documented on the page.
+  const normalizedResponsePayload =
+    isMergeMode && isEmptyJsonObjectString(rawIncomingResponsePayload)
+      ? normalizePrettyJsonString(existingTf.responsePayloadJson, '')
+      : rawIncomingResponsePayload;
   const isResponseEmptyObj = isEmptyJsonObjectString(normalizedResponsePayload);
+
+  const normalizedFields = {
+    httpMethod: tf.httpMethod || existingTf.httpMethod || 'POST',
+    endpointPath: tf.endpointPath || existingTf.endpointPath || '/api/v1/resource',
+    serviceName: tf.serviceName || existingTf.serviceName || 'Core Backend Service',
+    headersAndParams:
+      resolvedWorkType === WORK_TYPES.API_DEVELOPMENT
+        ? ensureRequiredApiHeaders(tf.headersAndParams)
+        : Array.isArray(tf.headersAndParams)
+          ? tf.headersAndParams
+          : [],
+    requestPayloadJson: normalizePrettyJsonString(
+      tf.requestPayloadJson,
+      normalizePrettyJsonString(existingTf.requestPayloadJson, '')
+    ),
+    responseFields: isResponseEmptyObj
+      ? []
+      : Array.isArray(tf.responseFields)
+        ? tf.responseFields
+        : [],
+    responsePayloadJson: normalizedResponsePayload,
+    statusCodes: Array.isArray(tf.statusCodes) ? tf.statusCodes : [],
+    dbEngine: 'SQL Server',
+    schemaName: tf.schemaName || existingTf.schemaName || 'dbo',
+    tableName: tf.tableName || existingTf.tableName || 'sample_entity_table',
+    erdSummary: tf.erdSummary || existingTf.erdSummary || '',
+    columns:
+      resolvedWorkType === WORK_TYPES.DATABASE_DESIGN
+        ? ensureRequiredDbColumns(tf.columns)
+        : Array.isArray(tf.columns)
+          ? tf.columns
+          : [],
+    indexes: Array.isArray(tf.indexes) ? tf.indexes : [],
+  };
+
+  const mergedFields = isMergeMode
+    ? mergeTemplateFields({
+        workType: resolvedWorkType,
+        existing: existingFields?.templateFields || {},
+        incoming: normalizedFields,
+      })
+    : normalizedFields;
 
   return {
     workType: resolvedWorkType,
     model,
+    mode,
     changeSummary: Array.isArray(parsedResult.changeSummary)
       ? parsedResult.changeSummary
       : ['Extracted latest specification details from Jira card'],
     subtaskDescription:
-      parsedResult.subtaskDescription || issueContext.descriptionText || issueContext.summary,
-    templateFields: {
-      httpMethod: tf.httpMethod || 'POST',
-      endpointPath: tf.endpointPath || '/api/v1/resource',
-      serviceName: tf.serviceName || 'Core Backend Service',
-      headersAndParams:
-        resolvedWorkType === WORK_TYPES.API_DEVELOPMENT
-          ? ensureRequiredApiHeaders(tf.headersAndParams)
-          : Array.isArray(tf.headersAndParams)
-            ? tf.headersAndParams
-            : [],
-      requestPayloadJson: normalizePrettyJsonString(tf.requestPayloadJson, ''),
-      responseFields: isResponseEmptyObj
-        ? []
-        : Array.isArray(tf.responseFields)
-          ? tf.responseFields
-          : [],
-      responsePayloadJson: normalizedResponsePayload,
-      statusCodes: Array.isArray(tf.statusCodes) ? tf.statusCodes : [],
-      dbEngine: 'SQL Server',
-      schemaName: tf.schemaName || 'dbo',
-      tableName: tf.tableName || 'sample_entity_table',
-      erdSummary: tf.erdSummary || '',
-      columns:
-        resolvedWorkType === WORK_TYPES.DATABASE_DESIGN
-          ? ensureRequiredDbColumns(tf.columns)
-          : Array.isArray(tf.columns)
-            ? tf.columns
-            : [],
-      indexes: Array.isArray(tf.indexes) ? tf.indexes : [],
-    },
+      (isMergeMode ? String(parsedResult.subtaskDescription || '').trim() : '') ||
+      (isMergeMode ? String(existingFields?.subtaskDescription || '').trim() : '') ||
+      parsedResult.subtaskDescription ||
+      issueContext.descriptionText ||
+      issueContext.summary,
+    templateFields: mergedFields,
   };
 }
 

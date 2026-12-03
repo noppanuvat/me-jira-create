@@ -3,6 +3,7 @@ import { getConfig } from '../config/env.js';
 import {
   TEMPLATE_METADATA,
   buildConfluencePageTitle,
+  parseConfluenceStorageHtml,
 } from '../templates/confluenceTemplates.js';
 import {
   searchParentIssues,
@@ -46,7 +47,8 @@ router.get('/config/defaults', (req, res) => {
     geminiConfigured: Boolean(config.gemini?.apiKey),
     geminiModel: config.gemini?.model || 'gemini-2.5-flash',
     openrouterConfigured: Boolean(config.openrouter?.apiKey),
-    aiModels: config.aiModels || [],
+    aiModels: config.aiModels,
+    aiModelOptions: config.aiModelOptions,
     defaultAiModel: config.defaultAiModel || config.gemini?.model || 'gemini-2.5-flash',
     defaults: config.defaults,
     templates: Object.values(TEMPLATE_METADATA),
@@ -483,13 +485,14 @@ router.post('/workflow/retry-confluence', async (req, res, next) => {
  */
 router.post('/workflow/sync-analyze', async (req, res, next) => {
   try {
-    const { issueKey, confluencePageId, workType, model } = req.body || {};
+    const { issueKey, confluencePageId, workType, model, mode } = req.body || {};
     if (!issueKey) {
       return res.status(400).json({
         error: { message: 'Jira issueKey is required for AI sync analysis.' },
       });
     }
 
+    const syncMode = mode === 'update' ? 'update' : 'create';
     const issueContext = await getJiraIssueSyncContext(issueKey);
     const resolvedPageId =
       confluencePageId || issueContext.linkedConfluencePage?.id || null;
@@ -506,17 +509,28 @@ router.post('/workflow/sync-analyze', async (req, res, next) => {
     const targetWorkType =
       workType || issueContext.inferredWorkType || 'API_DEVELOPMENT';
 
+    // UPDATE mode needs the spec already documented on the page as its baseline,
+    // so only the fields the Jira card actually changes get written back.
+    let existingFields = null;
+    if (syncMode === 'update' && currentConfluencePage?.storageHtml) {
+      existingFields = parseConfluenceStorageHtml(currentConfluencePage.storageHtml);
+    }
+
     const analysis = await analyzeJiraForConfluenceSync({
       issueContext,
       currentConfluencePage,
       workType: targetWorkType,
       model: String(model || '').trim(),
+      mode: syncMode,
+      existingFields,
     });
 
     res.json({
       issueContext,
       confluencePage: currentConfluencePage || issueContext.linkedConfluencePage || null,
       analysis,
+      mode: syncMode,
+      existingFields: existingFields?.templateFields || null,
     });
   } catch (err) {
     next(err);
@@ -539,6 +553,7 @@ router.post('/workflow/sync-apply', async (req, res, next) => {
       confluencePageId,
       customPageTitle,
       templateFields,
+      mode,
     } = req.body || {};
 
     if (!issueKey || !confluencePageId) {
@@ -559,6 +574,7 @@ router.post('/workflow/sync-apply', async (req, res, next) => {
       subtaskDescription,
       customPageTitle,
       templateFields,
+      mode: mode === 'update' ? 'update' : 'create',
     });
 
     // Ensure remote link exists on the Jira issue

@@ -54,6 +54,14 @@ export const REQUIRED_API_HEADERS = [
     example: 'application/json',
     description: 'JSON request content type',
   },
+  {
+    name: 'X-Application-Id',
+    location: 'Header',
+    type: 'String',
+    mandatory: 'Mandatory',
+    example: 'BAYKSC20260803000503',
+    description: 'Application ID of the calling application (e.g. BAYKSC20260803000503)',
+  },
 ];
 
 export function ensureRequiredApiHeaders(headersAndParams = []) {
@@ -253,6 +261,377 @@ export function buildConfluencePageTitle({ subtaskKey, workType, subtaskSummary,
     .replace(/^\[(API|DB)\]\s*/i, '')
     .trim();
   return `${meta.defaultTitlePrefix}: ${cleanSummary}`;
+}
+
+/* ------------------------------------------------------------------ *
+ * UPDATE (merge) mode helpers
+ *
+ * The storage HTML generated below has a stable shape, so it can be parsed
+ * back into templateFields. UPDATE mode uses that baseline to keep every
+ * detail already documented in Confluence and only apply what the Jira card
+ * actually changed.
+ * ------------------------------------------------------------------ */
+
+export const API_FIELD_DEFAULTS = {
+  httpMethod: 'POST',
+  endpointPath: '/api/v1/resource',
+  serviceName: 'Core Backend Service',
+};
+
+export const DB_FIELD_DEFAULTS = {
+  schemaName: 'dbo',
+  tableName: 'sample_entity_table',
+};
+
+function decodeHtmlEntities(value = '') {
+  return String(value)
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+}
+
+function stripTags(value = '') {
+  return decodeHtmlEntities(String(value).replace(/<[^>]*>/g, ''))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitSections(html = '', tag = 'h2') {
+  const re = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'gi');
+  const sections = [];
+  let match;
+  let lastHeading = null;
+  let lastIndex = 0;
+  while ((match = re.exec(String(html))) !== null) {
+    if (lastHeading !== null) {
+      sections.push({ heading: lastHeading, body: String(html).slice(lastIndex, match.index) });
+    }
+    lastHeading = stripTags(match[1]);
+    lastIndex = re.lastIndex;
+  }
+  if (lastHeading !== null) {
+    sections.push({ heading: lastHeading, body: String(html).slice(lastIndex) });
+  }
+  return sections;
+}
+
+function findSection(sections, prefix) {
+  const needle = String(prefix || '').toLowerCase();
+  return sections.find((section) => section.heading.toLowerCase().startsWith(needle)) || null;
+}
+
+function parseTableRows(sectionHtml = '') {
+  const source = String(sectionHtml || '');
+  const tbody = source.match(/<tbody[^>]*>([\s\S]*?)<\/tbody>/i);
+  const scope = tbody ? tbody[1] : source;
+  const rows = [];
+  const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch;
+  while ((rowMatch = rowRe.exec(scope)) !== null) {
+    const cells = [];
+    const cellRe = /<(td|th)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/gi;
+    let cellMatch;
+    while ((cellMatch = cellRe.exec(rowMatch[1])) !== null) {
+      cells.push(stripTags(cellMatch[2]));
+    }
+    if (cells.length > 0) rows.push(cells);
+  }
+  return rows;
+}
+
+function parseCodeBlock(sectionHtml = '') {
+  const match = String(sectionHtml || '').match(
+    /<ac:plain-text-body[^>]*>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/ac:plain-text-body>/i
+  );
+  if (!match) return '';
+  return match[1].replace(/\]\]\]\]><!\[CDATA\[>/g, ']]>').trim();
+}
+
+function extractParagraphs(body = '') {
+  const out = [];
+  const re = /<p[^>]*>([\s\S]*?)<\/p>/gi;
+  let match;
+  while ((match = re.exec(String(body || ''))) !== null) {
+    const text = stripTags(match[1]);
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+/**
+ * Parses Confluence storage HTML produced by buildConfluenceStorageHtml back
+ * into the same templateFields shape. Returns { workType, subtaskDescription,
+ * templateFields } with empty/default values when a section is missing.
+ */
+export function parseConfluenceStorageHtml(html = '') {
+  const sections = splitSections(html, 'h2');
+  const isDb = Boolean(
+    findSection(sections, '3. Table & Column Definitions') ||
+      findSection(sections, '4. Primary Keys')
+  );
+
+  if (isDb) {
+    const overview = findSection(sections, '1. Overview');
+    const overviewParagraphs = extractParagraphs(overview?.body || '');
+    const subtaskDescription = overviewParagraphs
+      .filter((paragraph) => !/^database engine\b/i.test(paragraph))
+      .join('\n')
+      .trim();
+
+    const overviewRows = overview ? parseTableRows(overview.body) : [];
+    const engineRow = overviewRows.find((row) => /^database engine$/i.test(row[0] || '')) || [];
+    const tableRow = overviewRows.find((row) => /^primary table/i.test(row[0] || '')) || [];
+
+    const erdSection = findSection(sections, '2. Entity Relationship');
+    const erdSummary = erdSection ? extractParagraphs(erdSection.body).join('\n').trim() : '';
+
+    const columnRows = parseTableRows(findSection(sections, '3. Table')?.body || '');
+    const columns = columnRows
+      .map((row) => ({
+        name: row[0] || '',
+        dataType: row[1] || '',
+        nullable: row[2] || 'NO',
+        defaultValue: row[3] || '-',
+        description: row[4] || '',
+      }))
+      .filter((column) => column.name);
+
+    const indexRows = parseTableRows(findSection(sections, '4. Primary Keys')?.body || '');
+    const indexes = indexRows
+      .map((row) => ({
+        name: row[0] || '',
+        type: row[1] || '',
+        columns: row[2] || '',
+        notes: row[3] || '',
+      }))
+      .filter((index) => index.name);
+
+    return {
+      workType: WORK_TYPES.DATABASE_DESIGN,
+      subtaskDescription,
+      templateFields: {
+        dbEngine: 'SQL Server',
+        schemaName: engineRow[3] || DB_FIELD_DEFAULTS.schemaName,
+        tableName: tableRow[1] || '',
+        erdSummary,
+        columns,
+        indexes,
+      },
+    };
+  }
+
+  // API Development template
+  const overview = findSection(sections, '1. Objective');
+  const overviewBody = overview?.body || '';
+  const overviewParagraphs = extractParagraphs(overviewBody);
+  const serviceMatch = overviewBody.match(/Target Service:<\/strong>\s*([\s\S]*?)<\/p>/i);
+  const subtaskDescription = overviewParagraphs
+    .filter((paragraph) => !/^target service:/i.test(paragraph))
+    .join('\n')
+    .trim();
+
+  const endpointRows = parseTableRows(findSection(sections, '2. Endpoint')?.body || '');
+  const endpointRow = endpointRows[0] || [];
+
+  const requestSection = findSection(sections, '3. Request Contract');
+  const requestSubs = requestSection ? splitSections(requestSection.body, 'h3') : [];
+  const headerSub = findSection(requestSubs, '3.1');
+  const requestPayloadSub = findSection(requestSubs, '3.2');
+
+  const headersAndParams = (headerSub ? parseTableRows(headerSub.body) : [])
+    .map((row) => ({
+      name: row[0] || '',
+      location: row[1] || 'Body',
+      type: row[2] || 'String',
+      mandatory: row[3] || 'Mandatory',
+      example: row[4] || '',
+      description: row[5] || '',
+    }))
+    .filter((param) => param.name);
+
+  const responseSection = findSection(sections, '4. Response Contract');
+  const responseSubs = responseSection ? splitSections(responseSection.body, 'h3') : [];
+  const responseFieldsSub = findSection(responseSubs, '4.1');
+  const responsePayloadSub = findSection(responseSubs, '4.2');
+  const statusSub = findSection(responseSubs, '4.3');
+
+  const responseFields = (responseFieldsSub ? parseTableRows(responseFieldsSub.body) : [])
+    .map((row) => ({
+      name: row[0] || '',
+      type: row[1] || 'String',
+      mandatory: row[2] || 'Mandatory',
+      example: row[3] || '',
+      description: row[4] || '',
+    }))
+    .filter((field) => field.name);
+
+  const statusCodes = (statusSub ? parseTableRows(statusSub.body) : [])
+    .map((row) => ({
+      httpStatus: row[0] || '',
+      errorCode: row[1] || '',
+      scenario: row[2] || '',
+    }))
+    .filter((entry) => entry.httpStatus);
+
+  return {
+    workType: WORK_TYPES.API_DEVELOPMENT,
+    subtaskDescription,
+    templateFields: {
+      httpMethod: endpointRow[0] || API_FIELD_DEFAULTS.httpMethod,
+      endpointPath: endpointRow[1] || '',
+      serviceName: stripTags(serviceMatch?.[1] || ''),
+      headersAndParams,
+      requestPayloadJson: requestPayloadSub ? parseCodeBlock(requestPayloadSub.body) : '',
+      responseFields,
+      responsePayloadJson: responsePayloadSub ? parseCodeBlock(responsePayloadSub.body) : '',
+      statusCodes,
+    },
+  };
+}
+
+function pickPreferredString(incoming, existing, fallback = '') {
+  const incomingValue = String(incoming ?? '').trim();
+  const existingValue = String(existing ?? '').trim();
+  if (incomingValue) return incomingValue;
+  return existingValue || fallback;
+}
+
+function pickFieldValue(incoming, existing, placeholder) {
+  const incomingValue = String(incoming ?? '').trim();
+  const existingValue = String(existing ?? '').trim();
+  if (!incomingValue) return existingValue || placeholder || '';
+  // Never let a hardcoded template default clobber a real documented value.
+  if (placeholder && incomingValue === placeholder && existingValue && existingValue !== placeholder) {
+    return existingValue;
+  }
+  return incomingValue;
+}
+
+function pickPayload(incoming, existing) {
+  const incomingValue = String(incoming ?? '').trim();
+  const existingValue = String(existing ?? '').trim();
+  const incomingEmpty = !incomingValue || incomingValue === '{}';
+  const existingEmpty = !existingValue || existingValue === '{}';
+  if (incomingEmpty && !existingEmpty) return existingValue;
+  return incomingValue || existingValue;
+}
+
+function itemKey(kind, item = {}) {
+  const name = String(item.name || '').trim().toLowerCase();
+  if (kind === 'status') {
+    return String(item.errorCode || item.httpStatus || '').trim().toLowerCase();
+  }
+  return name;
+}
+
+function mergeItemPreserving(existingItem = {}, incomingItem = {}) {
+  const merged = { ...existingItem };
+  for (const [key, value] of Object.entries(incomingItem)) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
+    merged[key] = value;
+  }
+  return merged;
+}
+
+function unionByKey(kind, existing = [], incoming = []) {
+  const result = [];
+  const indexByKey = new Map();
+  for (const item of Array.isArray(existing) ? existing : []) {
+    const key = itemKey(kind, item);
+    if (!key) continue;
+    indexByKey.set(key, result.length);
+    result.push({ ...item });
+  }
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    const key = itemKey(kind, item);
+    if (!key) continue;
+    if (indexByKey.has(key)) {
+      const index = indexByKey.get(key);
+      result[index] = mergeItemPreserving(result[index], item);
+    } else {
+      indexByKey.set(key, result.length);
+      result.push({ ...item });
+    }
+  }
+  return result;
+}
+
+/**
+ * Merges the AI-extracted fields into the fields already on the Confluence
+ * page. Scalar values from the AI win only when they are meaningful (not a
+ * template default); arrays are unioned by key so previously documented
+ * headers, response fields, status codes, columns and indexes are kept.
+ */
+export function mergeTemplateFields({ workType, existing = {}, incoming = {} }) {
+  const existingFields = existing || {};
+  const incomingFields = incoming || {};
+
+  if (workType === WORK_TYPES.DATABASE_DESIGN) {
+    return {
+      dbEngine: 'SQL Server',
+      schemaName: pickFieldValue(
+        incomingFields.schemaName,
+        existingFields.schemaName,
+        DB_FIELD_DEFAULTS.schemaName
+      ),
+      tableName: pickFieldValue(
+        incomingFields.tableName,
+        existingFields.tableName,
+        DB_FIELD_DEFAULTS.tableName
+      ),
+      erdSummary: pickPreferredString(incomingFields.erdSummary, existingFields.erdSummary, ''),
+      columns: ensureRequiredDbColumns(
+        unionByKey('column', existingFields.columns, incomingFields.columns)
+      ),
+      indexes: unionByKey('index', existingFields.indexes, incomingFields.indexes),
+    };
+  }
+
+  const incomingResponseFields = Array.isArray(incomingFields.responseFields)
+    ? incomingFields.responseFields
+    : [];
+  const existingResponseFields = Array.isArray(existingFields.responseFields)
+    ? existingFields.responseFields
+    : [];
+
+  return {
+    httpMethod: pickFieldValue(
+      incomingFields.httpMethod,
+      existingFields.httpMethod,
+      // 'POST' is a real method, not a placeholder — let an explicit value win.
+      ''
+    ),
+    endpointPath: pickFieldValue(
+      incomingFields.endpointPath,
+      existingFields.endpointPath,
+      API_FIELD_DEFAULTS.endpointPath
+    ),
+    serviceName: pickFieldValue(
+      incomingFields.serviceName,
+      existingFields.serviceName,
+      API_FIELD_DEFAULTS.serviceName
+    ),
+    headersAndParams: ensureRequiredApiHeaders(
+      unionByKey('header', existingFields.headersAndParams, incomingFields.headersAndParams)
+    ),
+    requestPayloadJson: pickPayload(
+      incomingFields.requestPayloadJson,
+      existingFields.requestPayloadJson
+    ),
+    responseFields:
+      incomingResponseFields.length > 0
+        ? unionByKey('response', existingResponseFields, incomingResponseFields)
+        : existingResponseFields,
+    responsePayloadJson: pickPayload(
+      incomingFields.responsePayloadJson,
+      existingFields.responsePayloadJson
+    ),
+    statusCodes: unionByKey('status', existingFields.statusCodes, incomingFields.statusCodes),
+  };
 }
 
 export function buildConfluenceStorageHtml({

@@ -18,19 +18,38 @@ export function getConfig() {
     process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1/chat/completions';
   const aiModels = (
     process.env.AI_MODELS ||
-    [
-      geminiModel,
-      'google/gemini-4-hydrogen',
-      'openai/gpt-6.1-terra',
-      'deepseek/deepseek-v4.1-flash-1017',
-      'z-ai/glm-5.3-flash',
-      'minimax/minimax-m3.1-flash:free',
-    ].join(',')
+    [geminiModel, 'google/gemini-4-hydrogen'].join(',')
   )
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
   const uniqueAiModels = [...new Set([geminiModel, ...aiModels])];
+
+  // Unified display pattern: "<Model Name> · <Provider>[ · Free]"
+  const formatModelLabel = (id) => {
+    const isOpenRouter = String(id).includes('/');
+    const isFree = String(id).endsWith(':free');
+    let base = String(id).replace(/^[^/]+\//, '').replace(/:free$/, '');
+    base = base.replace(/-(?:\d{4}|\d{3,4})$/, ''); // strip snapshot version suffixes
+    const name = base
+      .split('-')
+      .filter(Boolean)
+      .map((word) => {
+        const lower = word.toLowerCase();
+        if (lower === 'gpt') return 'GPT';
+        if (lower === 'glm') return 'GLM';
+        if (lower === 'llm') return 'LLM';
+        return word.charAt(0).toUpperCase() + word.slice(1);
+      })
+      .join(' ');
+    const provider = isOpenRouter ? 'OpenRouter' : 'Gemini API';
+    return `${name} · ${provider}${isFree ? ' · Free' : ''}`;
+  };
+
+  const aiModelOptions = uniqueAiModels.map((id) => ({
+    id,
+    label: formatModelLabel(id),
+  }));
 
   return {
     port: Number(process.env.PORT || 3001),
@@ -49,6 +68,7 @@ export function getConfig() {
       url: openrouterUrl,
     },
     aiModels: uniqueAiModels,
+    aiModelOptions,
     defaultAiModel: geminiModel,
     defaults: {
       jiraProjectKey: process.env.DEFAULT_JIRA_PROJECT_KEY || 'PAY',

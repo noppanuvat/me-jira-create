@@ -27,7 +27,45 @@
           </v-chip>
         </div>
 
-        <!-- Jira Issue Search Autocomplete -->
+        <!-- Sync mode: merge into the existing page vs full rebuild -->
+        <div class="d-flex flex-wrap align-center ga-3 mb-3">
+          <v-btn-toggle
+            v-model="syncMode"
+            mandatory
+            density="comfortable"
+            variant="outlined"
+            color="primary"
+            class="sync-mode-toggle"
+          >
+            <v-btn value="update" size="small" prepend-icon="mdi-content-save-edit-outline">
+              Update (merge)
+            </v-btn>
+            <v-btn value="create" size="small" prepend-icon="mdi-file-refresh-outline">
+              Full sync (rebuild)
+            </v-btn>
+          </v-btn-toggle>
+          <v-chip
+            size="x-small"
+            :color="syncMode === 'update' ? 'success' : 'grey-darken-2'"
+            variant="tonal"
+            class="font-weight-medium"
+          >
+            {{ syncMode === 'update' ? 'Keeps existing page data' : 'Regenerates the whole page' }}
+          </v-chip>
+        </div>
+
+        <v-alert
+          v-if="syncMode === 'update'"
+          type="info"
+          variant="tonal"
+          density="compact"
+          rounded="lg"
+          class="mb-4 text-caption"
+        >
+          Update mode merges this Jira card into the linked Confluence page. Headers, payloads,
+          response fields and status codes that the card does not mention are kept as they are.
+          Full sync rebuilds the whole page from the card only.
+        </v-alert>
         <v-autocomplete
           v-model="selectedIssue"
           :items="syncIssues"
@@ -512,6 +550,10 @@ const props = defineProps({
 
 const workTypeSelectItems = WORK_TYPE_OPTIONS;
 
+// 'update' merges the Jira card into the existing Confluence page and keeps
+// everything the card does not change; 'create' rebuilds the page from scratch.
+const syncMode = ref('update');
+
 const syncIssues = ref([]);
 const loadingIssues = ref(false);
 const selectedIssue = ref(null);
@@ -630,6 +672,7 @@ async function handleAnalyzeWithAi() {
       confluencePageId: resolvedConfluencePageId.value || undefined,
       workType: workType.value,
       model: props.aiModel,
+      mode: syncMode.value,
     });
 
     issueContext.value = data.issueContext;
@@ -672,6 +715,7 @@ async function handleConfirmSync() {
       workType: workType.value,
       confluencePageId: resolvedConfluencePageId.value,
       templateFields: editableSpec.value.templateFields,
+      mode: syncMode.value,
     });
 
     syncResult.value = data;
@@ -701,6 +745,14 @@ watch(
   { immediate: true }
 );
 
+// The merge itself happens during Analyze, so a stale result must not be
+// applied under the other mode — force a re-analysis when the mode changes.
+watch(syncMode, () => {
+  analysisResult.value = null;
+  syncResult.value = null;
+  syncError.value = '';
+});
+
 onMounted(async () => {
   await loadSyncIssues('');
 });
@@ -710,6 +762,12 @@ onMounted(async () => {
 .sticky-preview {
   position: sticky;
   top: 84px;
+}
+.sync-mode-toggle {
+  gap: 10px;
+}
+.sync-mode-toggle :deep(.v-btn) {
+  border-radius: 10px !important;
 }
 .font-monospace :deep(textarea) {
   font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
