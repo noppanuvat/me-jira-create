@@ -230,6 +230,13 @@ ${emptyResponseRule}
 ${extraFieldsRule}
 4. For Section 4.3 Status & Error Codes ("statusCodes"):
    - When the Jira Description or Comments mention specific Exception class names (for example: "throw ApplicationNotFoundFieldException (412)", "throw ApplicationInvalidFieldException (412)", "throw CustomerInformationNotFoundException (500)", "throw PrescreenType1Exception (412)"), you MUST use the exact Exception class name in the "errorCode" field (e.g. "ApplicationNotFoundFieldException") instead of a generic error code, pair it with its HTTP status code in "httpStatus" (e.g. "412", "500", "410/417"), and describe the condition in "scenario". Create a separate entry in "statusCodes" for each exception/error case mentioned in Jira.
+   - For 3rd-party / downstream error cases (or when Jira names no specific Exception class), the "errorCode" MUST use the standard 8-character error code pattern: [ErrorType:1][Channel:1][Domain:2][Service:2][RunningNumber:2] (e.g. B3010201, D3010201, E3010201).
+     * Digit 1 Error Type: B = business rule violation → HTTP 422; D = 3rd party replied but unsuccessful and not handled by us → HTTP 500; E = no response / unreachable / general failure → HTTP 500.
+     * Digit 2 Channel: 1 = ONEApp, 2 = Kept, 3 = UChoose, 4 = Go.
+     * Digits 3-4 Domain: 01 = credit card, 02 = onboarding, 03 = common.
+     * Digits 5-6 Service within the domain (UCHOOSE Service Code): Domain 01 (credit card): 01 = oneapp-creditcard-epr, 02 = oneapp-creditcard-ndid, 03 = oneapp-creditcard-naos-provider, 04 = oneapp-creditcard-billpayment, 05 = oneapp-creditcard-control, 06 = oneapp-creditcard-tc, 07 = oneapp-och-creditcard, 08 = oneapp-creditcard, 09 = oneapp-creditcard-history, 10 = oneapp-creditcard-billpayment-mpay, 11 = oneapp-creditcard-estatement, 12 = oneapp-creditcard-ncb-yearly, 13 = oneapp-creditcard-getcash, 14 = oneapp-creditcard-permline, 15 = oneapp-creditcard-atmpin, 16 = oneapp-creditcard-tempblock, 17 = oneapp-creditcard-activation; Domain 02 (onboarding): 01 = oneapp-onboarding-ndid, 02 = oneapp-onboarding-provider, 03 = oneapp-onboarding-sync-consent, 04 = oneapp-onboarding-credit-review, 05 = oneapp-onboarding-prescreen, 06 = oneapp-onboarding-application, 07 = oneapp-onboarding-campaign, 08 = oneapp-onboarding-customer, 09 = oneapp-onboarding-product, 10 = oneapp-onboarding-auth, 11 = oneapp-onboarding-master, 12 = oneapp-onboarding-workflow.
+     * Digits 7-8 Error Running Number: sequential number within that service, starting at 01 and increasing by 1 for each new error.
+   - 3rd party response mapping: HTTP 200 + response code = "00" → 200 Success; HTTP 200 + response code ≠ "00" with handleable business case → 422 with B code; HTTP 200 + response code ≠ "00" not handled → 500 with D code; 3rd party down (timeout / connection refused / no response) → 500 with E code. Never return HTTP 200 when the downstream response code ≠ "00".
 
 Jira Issue Key: ${issueContext.key}
 Jira Summary: ${issueContext.summary}
@@ -278,7 +285,7 @@ Return a valid JSON object matching this exact structure:
     "statusCodes": [
       {
         "httpStatus": "200 / 412 / 500 / ...",
-        "errorCode": "Exception class name if specified in Jira (e.g. ApplicationNotFoundFieldException), otherwise error code / SUCCESS",
+        "errorCode": "Exception class name if specified in Jira (e.g. ApplicationNotFoundFieldException); otherwise SUCCESS or the standard 8-character error code pattern [ErrorType][Channel][Domain:2][Service:2][RunningNumber:2] (e.g. B3010201, D3010201, E3010201)",
         "scenario": "When this status or exception is returned"
       }
     ]
